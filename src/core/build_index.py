@@ -68,6 +68,11 @@ def extract_company_model(filename: str) -> tuple[str, str]:
     return parts[0], parts[2]
 
 
+def extract_year(filename: str) -> str:
+    """从 chunk 文件名第 2 段提取年款，供点查和枚举精确过滤。"""
+    return Path(filename).stem.split("_")[1]
+
+
 def extract_doc_type(filename: str) -> str:
     """从 chunk 文件名提取文档类型（文件名第 4 段：配置表 / 用户手册）。
 
@@ -82,6 +87,7 @@ def load_chunks(chunks_dir: Path) -> list[dict]:
 
     附着字段（与 chunk 来源无关，统一在索引层生成）：
         company / model   品牌、车型（枚举过滤和点查路由都用）
+        year              年款（结构化年款条件精确过滤）
         doc_type          文档类型（配置表 / 用户手册，枚举路由锁定配置表）
         doc_name          显示名（行级 chunk 由 loader 生成，此处只补齐手册等缺省值）
     """
@@ -97,11 +103,13 @@ def load_chunks(chunks_dir: Path) -> list[dict]:
         with open(f, "r", encoding="utf-8") as fp:
             file_chunks = json.load(fp)
         company, model = extract_company_model(f.name)
+        year = extract_year(f.name)
         doc_type = extract_doc_type(f.name)
         doc_name = doc_display_name(f)
         for c in file_chunks:
             c["company"] = company
             c["model"] = model
+            c["year"] = year
             c["doc_type"] = doc_type
             if not c.get("doc_name"):
                 c["doc_name"] = doc_name
@@ -118,6 +126,7 @@ def to_nodes(chunks: list[dict]) -> list[TextNode]:
     metadata 只放标量（str/int/float/bool），path 拆成 chapter / section。
     这些字段写入当前向量库（chroma / elasticsearch），检索侧用同一套过滤：
         company / model   点查按品牌、车型缩小范围
+        year              点查和枚举按年款精确过滤
         doc_type          枚举锁定配置表
         category / param  行级配置表过滤（非行级为空串）
         loader / doc_name 切分来源和文档显示名
@@ -128,6 +137,7 @@ def to_nodes(chunks: list[dict]) -> list[TextNode]:
             metadata={
                 "company": c["company"],
                 "model": c["model"],
+                "year": c["year"],
                 "doc_type": c["doc_type"],
                 "page": c["page"],
                 "page_end": c.get("page_end", c["page"]),

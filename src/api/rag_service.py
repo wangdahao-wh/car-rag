@@ -6,12 +6,20 @@ RAG服务： 封装检索+重排+生成
 与 build_index 共用同一套工厂和目录规则，保证建库/检索一致。
 """
 
+import asyncio
 from pathlib import Path
 
 from src.core.build_index import get_index_dir
 from src.core.embedders import get_embedder
 from src.core.generate import generate, generate_stream, rewrite_compare_query
-from src.core.query_filter import detect_companies, detect_models, detect_out_of_scope, route_query
+from src.core.query_filter import (
+    available_vehicles,
+    detect_companies,
+    detect_models,
+    detect_out_of_scope_brands,
+    detect_vehicles,
+    route_query,
+)
 from src.core.rerankers import get_reranker
 from src.core.vectorstores import get_vector_store, vector_store_name
 
@@ -29,94 +37,153 @@ class RAGService:
         # 重排器由 .env 的 RERANK_MODEL 决定（bge / dashscope / none 对照组）
         self.reranker = get_reranker(top_n=5)
 
-    def _retrieve(self, question: str):
-        """检索 + 重排：按 route_query 的意图路由。
+    @staticmethod
+    def _subject(question: str, vehicle: dict | None) -> dict:
+        """确定单次检索对应的 coverage 主体。"""
+        if vehicle:
+            return dict(vehicle)
+        vehicles = detect_vehicles(question)
+        return vehicles[0] if vehicles else {}
 
-        - compare：拆成单车型子问题，各自路由检索后合并（否则双车型问题
-          只按第一个车型过滤，另一车型的证据全被滤掉）
-        - enumerate：按 route_query 给的配置表 + category 过滤
-        - point：company/model 过滤 + 向量检索
-        retriever 按问题动态创建，底层索引/模型是构造时加载的同一份。
-        """
+    def _retrieve_groups(
+        self,
+        question: str,
+        vehicle: dict | None = None,
+        required_doc_types: list[str] | None = None,
+    ) -> list[dict]:
+        """按子问题保留检索分组，供对比题逐主体计算 coverage。"""
+        out_of_scope_brands = detect_out_of_scope_brands(question)
         if not detect_companies(question) and not detect_models(question):
-            if detect_out_of_scope(question):
+            if out_of_scope_brands:
                 return []
 
-        route = route_query(question)
+        required_doc_types = required_doc_types or []
+        route = route_query(question, vehicle, required_doc_types)
         if route["intent"] == "compare":
-            return self._retrieve_compare(question)
+            groups = self._retrieve_compare(question, required_doc_types)
+        else:
+            retriever = self.index.as_retriever(similarity_top_k=POINT_K, filters=route["filters"])
+            nodes = retriever.retrieve(route["query"])
+            nodes = self.reranker.postprocess_nodes(nodes, query_str=route["query"])
+            groups = [{"query": route["query"], "subject": self._subject(question, vehicle), "nodes": nodes}]
 
-        retriever = self.index.as_retriever(similarity_top_k=POINT_K, filters=route["filters"])
-        nodes = retriever.retrieve(route["query"])
-        return self.reranker.postprocess_nodes(nodes, query_str=route["query"])
+        # 混合库内外主体时保留库内检索结果，并显式记录库外品牌缺失
+        groups.extend(
+            {"query": question, "subject": {"brand": brand, "model": ""}, "nodes": []}
+            for brand in out_of_scope_brands
+        )
+        return groups
 
-    def _retrieve_compare(self, question: str):
-        """对比题：LLM 改写成单车型问题，每路独立路由，按节点 id 去重合并。
-
-        reranker 每个子问题各取 top_n，合并后节点数 = 子问题数 × top_n，
-        让生成侧同时拿到两边的证据。
-        """
+    def _retrieve_compare(
+        self,
+        question: str,
+        required_doc_types: list[str] | None = None,
+    ) -> list[dict]:
+        """对比题拆成单车型子问题，每组独立路由和重排。"""
         subs = rewrite_compare_query(question, detect_models(question), detect_companies(question))
-        merged = {}
+        groups = []
         for sub in subs:
-            route = route_query(sub)
+            route = route_query(sub, required_doc_types=required_doc_types)
             nodes = self.index.as_retriever(
                 similarity_top_k=POINT_K, filters=route["filters"]
             ).retrieve(route["query"])
-            for n in self.reranker.postprocess_nodes(nodes, query_str=route["query"]):
-                merged[n.node.node_id] = n
-        return list(merged.values())
+            nodes = self.reranker.postprocess_nodes(nodes, query_str=route["query"])
+            groups.append({"query": sub, "subject": self._subject(sub, None), "nodes": nodes})
+        return groups
 
-    def retrieve_only(self, question: str) -> dict:
-        """只检索不生成（car-agent 的 clarify 歧义判定用，二期 HTTP 端点 POST /retrieve 的内核）。
+    def _retrieve(self, question: str, vehicle: dict | None = None) -> list:
+        """检索 + 重排；流式接口使用平铺节点，对比分组由调用方需要时保留。"""
+        return [
+            node
+            for group in self._retrieve_groups(question, vehicle)
+            for node in group["nodes"]
+        ]
 
-        与 ask() 的区别：跳过 LLM 生成环节，只做 检索 + 重排。
-
-        为什么需要这个方法：
-            car-agent 的 clarify 节点在「无车型词问题」上，只需分析检索结果的
-            车型分布与分数（是否跨 >=2 个车型且分数接近），据此判定要不要向
-            用户追问车型（car-agent/docs/SDD.md 3.4 / SPEC FR-CLR-01）。
-            若复用 ask()，每次判定都会白触发一次 DeepSeek 生成——
-            答案被直接丢弃，费 token 且多等 2-5 秒。
-
-        返回结构对齐 SDD 3.4 探测接口契约（sources 含 brand/model/page/score），
-        agent 侧无需感知 llama_index 的 NodeWithScore 内部结构。
-        注意：top_k 由构造时的 reranker.top_n 决定（当前 5），与契约默认值一致。
-        """
-        nodes = self._retrieve(question)
+    @staticmethod
+    def _source(node) -> dict:
+        metadata = node.node.metadata
+        doc_type = metadata.get("doc_type", "")
         return {
-            "sources": [
-                {
-                    "brand": n.node.metadata.get("company", ""),
-                    "model": n.node.metadata.get("model", ""),
-                    "page": n.node.metadata["page"],
-                    "chapter": n.node.metadata.get("chapter", ""),
-                    "section": n.node.metadata.get("section", ""),
-                    "score": n.score,
-                    "text": n.node.text[:100],
-                }
-                for n in nodes
-            ],
+            "brand": metadata.get("company", ""),
+            "model": metadata.get("model", ""),
+            "doc_type": doc_type,
+            "is_table": doc_type == "配置表",
+            "page": metadata["page"],
+            "chapter": metadata.get("chapter", ""),
+            "section": metadata.get("section", ""),
+            "score": float(node.score) if node.score is not None else None,
+            "text": node.node.text[:100],
         }
 
-    def ask(self, question: str) -> dict:
-        """完整回答： 检索 -- 重排 -- 生成"""
-        nodes = self._retrieve(question)
+    @staticmethod
+    def _coverage(groups: list[dict], required_doc_types: list[str]) -> dict:
+        """按主体和所需文档类型判定命中，配置表不能冒充用户手册。"""
+        required = set(required_doc_types)
+        found = []
+        missing = []
+        seen = set()
+        for group in groups:
+            subject = group["subject"]
+            if not subject:
+                continue
+            key = (subject.get("brand", ""), subject.get("model", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            nodes = [
+                node for node in group["nodes"]
+                if not required or node.node.metadata.get("doc_type", "") in required
+            ]
+            item = {"brand": key[0], "model": key[1]}
+            (found if nodes else missing).append(item)
+        return {"found": found, "missing": missing}
 
-        answer = generate(question,nodes)
-
+    async def retrieve_only(
+        self,
+        question: str,
+        vehicle: dict | None = None,
+        top_k: int = 5,
+    ) -> dict:
+        """只检索不生成，供车型歧义探测使用。"""
+        groups = await asyncio.wait_for(
+            asyncio.to_thread(self._retrieve_groups, question, vehicle),
+            timeout=60.0,
+        )
+        sources = [
+            self._source(node)
+            for group in groups
+            for node in group["nodes"]
+        ]
         return {
-            "answer":answer,
-            "sources":[
-                {
-                    "page" : n.node.metadata["page"],
-                    "chapter" : n.node.metadata.get("chapter", ""),
-                    "section" : n.node.metadata.get("section", ""),
-                    "text" : n.node.text[:100],
-                }
-                for n in nodes
-            ],
-            
+            "sources": sources[:top_k],
+            "vehicle_options": available_vehicles(),
+        }
+
+    async def ask(
+        self,
+        question: str,
+        vehicle: dict | None = None,
+        required_doc_types: list[str] | None = None,
+    ) -> dict:
+        """完整回答：检索和重排可逻辑取消，生成请求可异步取消。"""
+        required_doc_types = required_doc_types or []
+        groups = await asyncio.wait_for(
+            asyncio.to_thread(self._retrieve_groups, question, vehicle, required_doc_types),
+            timeout=60.0,
+        )
+        nodes = [node for group in groups for node in group["nodes"]]
+        answer = await generate(question, nodes)
+        sources = [self._source(node) for node in nodes]
+        required = set(required_doc_types)
+        grounded = any(
+            not required or source["doc_type"] in required
+            for source in sources
+        )
+        return {
+            "answer": answer,
+            "sources": sources,
+            "grounded": grounded,
+            "coverage": self._coverage(groups, required_doc_types),
         }
 
     def ask_stream(self, question: str):

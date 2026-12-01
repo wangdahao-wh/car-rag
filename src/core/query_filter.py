@@ -29,15 +29,26 @@ COMPANY_PATTERNS = {
 
 # 库外品牌指代：中文品牌名后紧跟"汽车"（如"小鹏汽车"）；非库内品牌则视为库外
 _OUT_OF_SCOPE_CAR = re.compile(r"([\u4e00-\u9fa5]{2,6})汽车")
+_GENERIC_CAR_REFERENCES = {"我的", "这辆", "那辆", "这台", "那台", "这款", "那款", "一辆"}
+
+
+def detect_out_of_scope_brands(query: str) -> list[str]:
+    """精确提取库外品牌，排除库内品牌和“我的汽车”等泛称。"""
+    brands = []
+    for match in _OUT_OF_SCOPE_CAR.finditer(query):
+        brand = match.group(1)
+        if any(brand.endswith(reference) for reference in _GENERIC_CAR_REFERENCES):
+            continue
+        if any(pattern.search(brand) for pattern in COMPANY_PATTERNS.values()):
+            continue
+        if brand not in brands:
+            brands.append(brand)
+    return brands
 
 
 def detect_out_of_scope(query: str) -> bool:
     """用正则识别「XX汽车」形式的库外品牌指代。"""
-    m = _OUT_OF_SCOPE_CAR.search(query)
-    if not m:
-        return False
-    brand = m.group(1)
-    return not any(pattern.search(brand) for pattern in COMPANY_PATTERNS.values())
+    return bool(detect_out_of_scope_brands(query))
 
 # 车型 → (查询词模式, 所属品牌)；顺序敏感：长词在前（03Plus 先于 03）
 # (?<!\d)03(?!\d)：前后不是数字，避免误匹配 2023 款等年份中的 03
@@ -53,6 +64,14 @@ MODEL_PATTERNS = {
 CONFIG_MODEL_ALIAS = {
     "2系": "M240i",
 }
+
+
+def available_vehicles() -> list[dict[str, str]]:
+    """返回当前语料车型集合，供 Agent 生成封闭式澄清选项。"""
+    return [
+        {"brand": brand, "model": model}
+        for model, (_, brand) in MODEL_PATTERNS.items()
+    ]
 
 # 枚举问题特征：问"一组装备"而不是单个功能的细节
 ENUMERATE_PATTERN = re.compile(r"有什么|有哪些|都有什么|哪些|都有|什么配置|清单")
@@ -151,6 +170,17 @@ def detect_company(query: str) -> str | None:
     return companies[0] if companies else None
 
 
+def detect_vehicles(query: str) -> list[dict[str, str]]:
+    """提取查询主体；车型优先，仅有品牌时 model 留空。"""
+    models = detect_models(query)
+    if models:
+        return [
+            {"brand": MODEL_PATTERNS[model][1], "model": model}
+            for model in models
+        ]
+    return [{"brand": company, "model": ""} for company in detect_companies(query)]
+
+
 def detect_category(query: str) -> str | None:
     """识别查询中的装备类别词，返回标准类别 key；无类别词返回 None。
 
@@ -176,52 +206,85 @@ def detect_intent(query: str) -> str:
     return "point"
 
 
-def build_query_filters(query: str) -> MetadataFilters | None:
-    """点查过滤条件：车型 > 品牌 > 全库。
-
-    - 识别到车型：company + model 双条件（车型属于唯一品牌，双保险）
-    - 只识别到品牌：仅 company 条件
-    - 都没有：返回 None（不过滤）
-    """
+def _query_vehicle(query: str, vehicle: dict | None) -> tuple[str | None, str | None]:
+    """结构化车型优先；未传时沿用问句中的品牌/车型识别。"""
+    if vehicle:
+        model = vehicle["model"]
+        brand = vehicle["brand"] or MODEL_PATTERNS[model][1]
+        return brand, model
     model = detect_model(query)
     if model:
-        _, company = MODEL_PATTERNS[model]
-        return MetadataFilters(filters=[
+        return MODEL_PATTERNS[model][1], model
+    return detect_company(query), None
+
+
+def build_query_filters(
+    query: str,
+    vehicle: dict | None = None,
+    required_doc_types: list[str] | None = None,
+) -> MetadataFilters | None:
+    """点查过滤条件：结构化车型 > 问句车型 > 品牌 > 全库。"""
+    company, model = _query_vehicle(query, vehicle)
+    filters: list[MetadataFilter] = []
+    if model:
+        filters.extend([
             MetadataFilter(key="company", value=company),
             MetadataFilter(key="model", value=model),
         ])
+    elif company:
+        filters.append(MetadataFilter(key="company", value=company))
+    if vehicle and vehicle.get("year"):
+        filters.append(MetadataFilter(key="year", value=vehicle["year"]))
+    if required_doc_types:
+        filters.append(MetadataFilter(
+            key="doc_type",
+            value=required_doc_types,
+            operator=FilterOperator.IN,
+        ))
+    return MetadataFilters(filters=filters) if filters else None
 
-    company = detect_company(query)
-    if company:
-        return MetadataFilters(filters=[MetadataFilter(key="company", value=company)])
 
-    return None
+def build_enumerate_filters(
+    query: str,
+    vehicle: dict | None = None,
+    required_doc_types: list[str] | None = None,
+) -> MetadataFilters | None:
+    """枚举过滤条件：按指定文档类型检索，配置表才附加行级和类别条件。
 
-
-def build_enumerate_filters(query: str) -> MetadataFilters | None:
-    """枚举过滤条件：品牌/车型 + doc_type=配置表 + category ∈ 映射分组。
-
-    - 类别词命中：按品牌映射到原生分组名集合（IN 匹配）
+    - 未指定文档类型：保持配置表 + param + category 的原有语义
+    - 指定用户手册或混合类型：仅使用通用主体、年款和文档类型条件
+    - 配置表类别词命中：按品牌映射到原生分组名集合（IN 匹配）
     - 该品牌没有对应分组：用不存在的哨兵值构造恒空过滤，
       让上层拿到空结果而不是退化成全表枚举
-    - 无类别词（如"配置表都有什么"）：不加 category 条件，全表枚举
     """
     filters: list[MetadataFilter] = []
+    config_only = not required_doc_types or set(required_doc_types) == {"配置表"}
 
-    model = detect_model(query)
+    company, model = _query_vehicle(query, vehicle)
     if model:
-        _, company = MODEL_PATTERNS[model]
         brand = company
-        # 2系手册没有配置表，枚举走 M240i 配置表
-        config_model = CONFIG_MODEL_ALIAS.get(model, model)
+        # 仅配置表枚举使用车型别名，手册必须保留原车型
+        config_model = CONFIG_MODEL_ALIAS.get(model, model) if config_only else model
         filters.append(MetadataFilter(key="company", value=company))
         filters.append(MetadataFilter(key="model", value=config_model))
     else:
-        brand = detect_company(query)
+        brand = company
         if brand:
             filters.append(MetadataFilter(key="company", value=brand))
 
-    filters.append(MetadataFilter(key="doc_type", value="配置表"))
+    if vehicle and vehicle.get("year"):
+        filters.append(MetadataFilter(key="year", value=vehicle["year"]))
+    if required_doc_types:
+        filters.append(MetadataFilter(
+            key="doc_type",
+            value=required_doc_types,
+            operator=FilterOperator.IN,
+        ))
+    else:
+        filters.append(MetadataFilter(key="doc_type", value="配置表"))
+    if not config_only:
+        return MetadataFilters(filters=filters)
+
     # 排除非行级 chunk（整表 HTML 无 param，对枚举无用）
     filters.append(MetadataFilter(key="param", value="", operator=FilterOperator.NE))
 
@@ -242,9 +305,15 @@ def build_enumerate_filters(query: str) -> MetadataFilters | None:
     return MetadataFilters(filters=filters) if filters else None
 
 
-def route_query(query: str) -> dict:
+def route_query(
+    query: str,
+    vehicle: dict | None = None,
+    required_doc_types: list[str] | None = None,
+) -> dict:
     """查询路由总入口：意图 + 过滤条件 + 检索用问题。
 
+    vehicle 是独立的结构化过滤条件，不拼进检索文本。
+    required_doc_types 限定证据类型，并用于对应主体的 coverage 判定。
     Returns:
         {"intent": "enumerate" | "point" | "compare",
          "query": 术语展开后的检索用问题,
@@ -259,7 +328,12 @@ def route_query(query: str) -> dict:
         return {
             "intent": intent,
             "query": expanded,
-            "filters": build_enumerate_filters(query),
+            "filters": build_enumerate_filters(query, vehicle, required_doc_types),
             "category": detect_category(query),
         }
-    return {"intent": intent, "query": expanded, "filters": build_query_filters(query), "category": None}
+    return {
+        "intent": intent,
+        "query": expanded,
+        "filters": build_query_filters(query, vehicle, required_doc_types),
+        "category": None,
+    }

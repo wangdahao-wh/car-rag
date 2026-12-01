@@ -4,16 +4,25 @@ import os
 import re
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
 load_dotenv()
 
 
 def _deepseek_client() -> OpenAI:
-    """DeepSeek OpenAI 兼容客户端。"""
+    """DeepSeek OpenAI 兼容同步客户端（流式与对比改写）。"""
     return OpenAI(
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         base_url="https://api.deepseek.com",
+    )
+
+
+def _deepseek_async_client() -> AsyncOpenAI:
+    """DeepSeek 异步客户端，普通问答可随停止请求取消。"""
+    return AsyncOpenAI(
+        api_key=os.getenv("DEEPSEEK_API_KEY"),
+        base_url="https://api.deepseek.com",
+        timeout=30.0,
     )
 
 
@@ -53,7 +62,7 @@ def rewrite_compare_query(query: str, models: list[str], companies: list[str]) -
     return rewritten
 
 
-def generate(question, contexts):
+async def generate(question, contexts):
     """基于检索到的上下文生成答案
     关键：prompt里强制约束「只依据资料 + 没有就说无法确定」"""
 
@@ -72,11 +81,12 @@ def generate(question, contexts):
 【问题】
 {question}"""
 
-    resp = _deepseek_client().chat.completions.create(
-        model="deepseek-chat",
-        temperature=0.3,
-        messages=[{"role":"user", "content":prompt}],
-    )
+    async with _deepseek_async_client() as client:
+        resp = await client.chat.completions.create(
+            model="deepseek-chat",
+            temperature=0.3,
+            messages=[{"role":"user", "content":prompt}],
+        )
     return resp.choices[0].message.content
 
 
