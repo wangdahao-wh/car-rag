@@ -115,6 +115,9 @@
   </header>
 
   <div class="card">
+    <div class="input-row" style="margin-bottom:10px">
+      <input type="text" id="token" placeholder="访问令牌（未开鉴权可留空）" autocomplete="off">
+    </div>
     <div class="input-row">
       <input type="text" id="question" placeholder="问点什么，比如：胎压数据在哪看？"
              autocomplete="off" autofocus>
@@ -140,6 +143,11 @@ const inputEl  = document.getElementById('question');
 const btnEl    = document.getElementById('askBtn');
 const answerEl = document.getElementById('answer');
 const sourcesEl = document.getElementById('sources');
+const tokenEl  = document.getElementById('token');
+
+// 访问令牌（开鉴权时需要）：从 localStorage 读取并持久化
+tokenEl.value = localStorage.getItem('rag_token') || '';
+tokenEl.addEventListener('input', () => localStorage.setItem('rag_token', tokenEl.value.trim()));
 
 // 点示例问题直接填入
 document.querySelectorAll('.example').forEach(el => {
@@ -168,15 +176,21 @@ async function ask() {
   answerEl.appendChild(cursor);
 
   try {
+    const headers = { 'Content-Type': 'application/json' };
+    const tk = tokenEl.value.trim();
+    if (tk) headers['Authorization'] = 'Bearer ' + tk;
+
     const resp = await fetch('/ask/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ question }),
     });
 
+    if (resp.status === 401) throw new Error('鉴权失败：请在上方填写正确的访问令牌');
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
-      throw new Error(err.detail?.[0]?.msg || `HTTP ${resp.status}`);
+      const msg = typeof err.detail === 'string' ? err.detail : err.detail?.[0]?.msg;
+      throw new Error(msg || `HTTP ${resp.status}`);
     }
 
     // ★ 逐块读取流式响应

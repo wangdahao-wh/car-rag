@@ -1,0 +1,26 @@
+# 局域网暴露覆盖层（可选）。
+# 作用：car-rag 仍只绑回环，由 Caddy 反代对外提供 TLS 与独立端口；
+#      应用层 Bearer 鉴权（MCP_TOKENS）始终生效。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d
+#   客户端地址：http(s)://<LAN-IP>:<LAN_PORT|LAN_HTTP_PORT>/mcp/
+#   （car-agent 把 RAG_MCP_URL 指向该地址，并配置同一个 RAG_MCP_TOKEN）
+
+services:
+  proxy:
+    image: caddy:2
+    depends_on:
+      - car-rag
+    ports:
+      - "${LAN_HTTP_PORT:-8088}:8088"   # 明文 HTTP（便于不支持自签 TLS 的客户端）
+      - "${LAN_HTTPS_PORT:-8443}:8443"  # 内网 TLS（需信任 Caddy 内部 CA）
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -7,8 +7,10 @@ services:
   car-rag:
     build: .
     image: car-rag:latest
+    # 默认只绑本机回环；LAN 暴露经反代层（见 docker-compose.lan.yml，含 TLS）。
+    # 临时直连 LAN 可设 BIND_ADDR=0.0.0.0（不推荐，会绕过反代层与 TLS）。
     ports:
-      - "8000:8000"
+      - "${BIND_ADDR:-127.0.0.1}:8000:8000"
     # 从 .env 读取 DEEPSEEK_API_KEY（.env 不提交到 git）
     env_file:
       - .env
@@ -24,7 +26,7 @@ services:
       - ./data/index:/app/data/index
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/ready"]
       interval: 30s
       timeout: 10s
       retries: 10

@@ -1,0 +1,32 @@
+# Caddy 反代（配 docker-compose.lan.yml 使用）。
+# 仅做 TLS + 端口收敛 + 可选网段限制；真正的鉴权在应用层（MCP_TOKENS Bearer）。
+
+# HTTPS（内网自签 CA，默认端口 8443）。客户端需信任该 CA：
+#   docker compose ... exec proxy cat /data/caddy/pki/authorities/local/root.crt
+# 或对不支持自签的客户端改用下面的 8088 明文入口。
+:8443 {
+	tls internal
+
+	# 可选：仅允许局域网网段（按需取消注释并改成你的网段）
+	# @lan remote_ip 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12
+	# handle @lan {
+	# 	reverse_proxy car-rag:8000
+	# }
+	# respond "forbidden" 403
+
+	reverse_proxy car-rag:8000 {
+		# ask 最长约 120s，放宽反代读超时
+		transport http {
+			read_timeout 300s
+		}
+	}
+}
+
+# 明文 HTTP（默认端口 8088），便于本地 mcp-remote / Inspector 接入。
+:8088 {
+	reverse_proxy car-rag:8000 {
+		transport http {
+			read_timeout 300s
+		}
+	}
+}

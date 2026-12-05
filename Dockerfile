@@ -37,4 +37,5 @@ ENV HF_HOME=/models \
 EXPOSE 8000
 
 ENTRYPOINT ["deploy/entrypoint.sh"]
-CMD ["python", "-m", "uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 单 worker：runs 注册表在进程内，多 worker 会破坏 stop/去重（见 src/api/guard.py）
+CMD ["python", "-m", "uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
